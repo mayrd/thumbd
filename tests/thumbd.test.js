@@ -647,17 +647,92 @@ test('mapConcurrent bounds parallelism, preserves order, and propagates errors',
   assert.equal(startedAfterError, 0);
 });
 
-test('withImageLock bounds concurrent image jobs to MAX_IMG_JOBS', async () => {
+test('withImageLock bounds concurrent image jobs to MAX_IMG_JOBS and reports waitMs', async () => {
+  thumbd.resetStats();
   let running = 0;
   let maxRunning = 0;
+  const waits = [];
   const total = thumbd.MAX_IMG_JOBS + 3;
   const jobs = Array.from({ length: total }, () => thumbd.withImageLock(async () => {
     running++;
     maxRunning = Math.max(maxRunning, running);
-    await new Promise(r => setTimeout(r, 20));
+    await new Promise(r => setTimeout(r, 25));
     running--;
+  }, {
+    onStart: ({ waitMs }) => { waits.push(waitMs); },
   }));
   await Promise.all(jobs);
   assert.ok(maxRunning <= thumbd.MAX_IMG_JOBS, `expected max ${thumbd.MAX_IMG_JOBS}, got ${maxRunning}`);
   assert.ok(maxRunning >= 1);
+  assert.equal(waits.length, total);
+  assert.ok(waits.some((w) => w >= 10), `expected queued jobs to report waitMs >= 10, got ${waits}`);
+  assert.ok(thumbd.getStatsSnapshot().maxWaitMs >= 10);
+});
+
+test('GET /thumb EXIF-rotated JPEG keeps portrait dimensions for contain and cover', async () => {
+  const rotPath = path.join(ROOT, 'exif-rot6.jpg');
+  await sharp({ create: { width: 64, height: 32, channels: 3, background: { r: 20, g: 120, b: 200 } } })
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toFile(rotPath);
+
+  const rContain = await get(`/thumb?path=${encodeURIComponent('exif-rot6.jpg')}&w=32&h=32`, { 'X-Thumb-Token': 'testtoken123' });
+  assert.equal(rContain.status, 200);
+  const mContain = await sharp(rContain.body).metadata();
+  assert.equal(mContain.width, 16);
+  assert.equal(mContain.height, 32);
+
+  const rCover = await get(`/thumb?path=${encodeURIComponent('exif-rot6.jpg')}&w=20&h=30&fit=cover`, { 'X-Thumb-Token': 'testtoken123' });
+  assert.equal(rCover.status, 200);
+  const mCover = await sharp(rCover.body).metadata();
+  assert.equal(mCover.width, 20);
+  assert.equal(mCover.height, 30);
+});
+
+test('withJobLock rejects queued job immediately on AbortSignal without invoking callback', async () => {
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  const activeHolders = [];
+  for (let i = 0; i < thumbd.MAX_JOBS; i++) {
+    activeHolders.push(thumbd.withJobLock(() => gate));
+  }
+
+  const ac = new AbortController();
+  let invoked = false;
+  const queued = thumbd.withJobLock(async () => {
+    invoked = true;
+    return 'ok';
+  }, { signal: ac.signal });
+
+  ac.abort();
+  await assert.rejects(queued, (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  assert.equal(invoked, false);
+
+  releaseGate();
+  await Promise.all(activeHolders);
+  assert.equal(invoked, false);
+});
+
+test('withImageLock rejects queued job immediately on AbortSignal without invoking callback', async () => {
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  const activeHolders = [];
+  for (let i = 0; i < thumbd.MAX_IMG_JOBS; i++) {
+    activeHolders.push(thumbd.withImageLock(() => gate));
+  }
+
+  const ac = new AbortController();
+  let invoked = false;
+  const queued = thumbd.withImageLock(async () => {
+    invoked = true;
+    return 'ok';
+  }, { signal: ac.signal });
+
+  ac.abort();
+  await assert.rejects(queued, (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  assert.equal(invoked, false);
+
+  releaseGate();
+  await Promise.all(activeHolders);
+  assert.equal(invoked, false);
 });

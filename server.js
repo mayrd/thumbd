@@ -24,6 +24,12 @@ const FFMPEG = process.env.THUMBD_FFMPEG || 'ffmpeg';
 const FFPROBE = process.env.THUMBD_FFPROBE || 'ffprobe';
 const V4L2 = process.env.THUMBD_V4L2 || 'drm';            // HW accel: 'drm' = stateless V4L2 (Pi 5 HEVC); '' = off
 const CPUS = Math.max(1, typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length);
+const WEBP_EFFORT = (() => {
+  const raw = (process.env.THUMBD_WEBP_EFFORT ?? '').trim();
+  if (raw === '') return 2;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) ? Math.max(0, Math.min(6, n)) : 2;
+})();
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.tif', '.tiff', '.bmp']);
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mpg', '.mpeg', '.avi', '.flv', '.wmv', '.asf', '.mkv', '.webm', '.m4v', '.ts']);
 
@@ -31,10 +37,17 @@ let sharpMod = null;
 function getSharp() {
   if (!sharpMod) {
     sharpMod = require('sharp');
+    // Disk cache in /cache already deduplicates thumbnails; disabling libvips'
+    // in-memory op cache avoids cross-thread mutex contention and saves RAM.
+    sharpMod.cache(false);
+    // JPEG/PNG decode and WebP encode are single-threaded per image; 1 thread
+    // per pipeline + parallel jobs avoids 4x4 thread thrashing on 4-core CPUs.
     const rawConc = (process.env.THUMBD_SHARP_CONCURRENCY ?? '').trim();
     if (rawConc !== '') {
       const n = parseInt(rawConc, 10);
       if (Number.isFinite(n) && n >= 0) sharpMod.concurrency(n);
+    } else {
+      sharpMod.concurrency(1);
     }
   }
   return sharpMod;
@@ -93,6 +106,17 @@ function safeVal(v) {
   return String(v ?? '-').replace(/[\r\n]+/g, ' ');
 }
 
+function makeAbortError() {
+  const err = new Error('aborted');
+  err.name = 'AbortError';
+  err.code = 'ABORT_ERR';
+  return err;
+}
+
+function isAbortErr(err) {
+  return Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+}
+
 // Is the path inside one of the roots? (symlink-safe via realpath)
 let resolvedRootsCache = null;
 async function getResolvedRoots() {
@@ -124,18 +148,19 @@ function send(res, code, body, headers = {}) {
 }
 
 // ---------- Video: codec + duration + display dimensions + HW-decode check ----------
-function probeVideo(realPath) {
+function probeVideo(realPath, signal) {
   // returns {codec, duration, width, height, rotation} or null.
   // width/height are the DISPLAY dimensions: ffprobe reports the raw sensor size,
   // while ffmpeg auto-rotates on playback. A 90/270 display matrix (phone
   // recordings are stored landscape) is therefore applied here — otherwise a
   // portrait video would be reported as landscape and the media wall would pick
   // the wrong tile shape.
+  if (signal && signal.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     execFile(FFPROBE, ['-v', 'error', '-select_streams', 'v:0',
       '-show_entries',
       'stream=codec_name,width,height:stream_side_data=rotation:format=duration',
-      '-of', 'json', realPath], { timeout: 15000 }, (err, stdout) => {
+      '-of', 'json', realPath], { timeout: 15000, ...(signal ? { signal } : {}) }, (err, stdout) => {
       if (err) return resolve(null);
       try {
         const d = JSON.parse(stdout);
@@ -167,7 +192,8 @@ function probeVideo(realPath) {
 // matches what the browser shows. ffprobe is NOT usable for this: it does not
 // report a JPEG's EXIF orientation and its process start is too slow for
 // per-item calls.
-function probeImageDimensions(realPath) {
+function probeImageDimensions(realPath, signal) {
+  if (signal && signal.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
     let sharp;
     try {
@@ -192,10 +218,10 @@ const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp',
                            '.tif', '.tiff', '.avif', '.heic']);
 
 // Videos -> ffprobe (display matrix), images -> sharp (EXIF orientation).
-function probeMediaDimensions(realPath) {
+function probeMediaDimensions(realPath, signal) {
   return IMAGE_EXT.has(path.extname(realPath).toLowerCase())
-    ? probeImageDimensions(realPath)
-    : probeVideo(realPath);
+    ? probeImageDimensions(realPath, signal)
+    : probeVideo(realPath, signal);
 }
 
 function hasV4l2Decoder(decoder) {
@@ -238,7 +264,8 @@ function pickDecoder(codec, v4l2Available) {
 }
 
 // ---------- Thumbnail generation ----------
-async function makeImageThumb(realPath, w, h, outTmp, fit = 'contain') {
+async function makeImageThumb(realPath, w, h, outTmp, fit = 'contain', signal = undefined) {
+  if (signal && signal.aborted) throw makeAbortError();
   const sharp = getSharp();
   const sharpFit = fit === 'cover' ? 'cover' : 'inside';  // cover = fill+crop, inside = contain (keep ratio)
   const vf = fit === 'cover'
@@ -246,9 +273,9 @@ async function makeImageThumb(realPath, w, h, outTmp, fit = 'contain') {
     : `scale=${w}:${h}:force_original_aspect_ratio=decrease`;
   try {
     await sharp(realPath, { failOn: 'none', limitInputPixels: 100_000_000 })
-      .rotate()                       // respect EXIF orientation
       .resize(w, h, { fit: sharpFit, withoutEnlargement: true })
-      .webp({ quality: 80 })
+      .rotate()                       // after resize: keeps JPEG/WebP shrink-on-load enabled while auto-swapping w/h for 90/270 EXIF
+      .webp({ quality: 80, effort: WEBP_EFFORT })
       .toFile(outTmp);
     return 'sharp';
   } catch (err) {
@@ -256,6 +283,7 @@ async function makeImageThumb(realPath, w, h, outTmp, fit = 'contain') {
     // BMP files fail with "Input file contains unsupported image format".
     // ffmpeg has a BMP decoder, so fall back to ffmpeg for image formats
     // sharp cannot read. The explicit -f webp is required (.tmp suffix).
+    if (signal && signal.aborted) throw makeAbortError();
     const ext = path.extname(realPath).toLowerCase();
     if (ext !== '.bmp') throw err;
     await new Promise((resolve, reject) => {
@@ -267,13 +295,14 @@ async function makeImageThumb(realPath, w, h, outTmp, fit = 'contain') {
         '-q:v', '4',
         '-f', 'webp',
         outTmp,
-      ], { timeout: 60000 }, (e) => e ? reject(e) : resolve());
+      ], { timeout: 60000, ...(signal ? { signal } : {}) }, (e) => e ? reject(e) : resolve());
     });
     return 'ffmpeg-bmp';
   }
 }
 
-async function makeVideoThumb(realPath, w, h, t, outTmp, decoder, fit = 'contain') {
+async function makeVideoThumb(realPath, w, h, t, outTmp, decoder, fit = 'contain', signal = undefined) {
+  if (signal && signal.aborted) throw makeAbortError();
   const seek = Math.max(0, t);
   const decArgs = decoder ? ['-hwaccel', decoder] : [];   // null = software; 'drm' = stateless V4L2 (Pi 5 HEVC)
   // cover = scale up to fill + crop to exact box; contain = keep source ratio
@@ -291,20 +320,25 @@ async function makeVideoThumb(realPath, w, h, t, outTmp, decoder, fit = 'contain
       '-q:v', '4',
       '-f', 'webp',                        // explicit, since .tmp suffix breaks detection
       outTmp,
-    ], { timeout: 60000 }, (err) => err ? reject(err) : resolve());
+    ], { timeout: 60000, ...(signal ? { signal } : {}) }, (err) => err ? reject(err) : resolve());
   });
 }
 
 // Bounded async concurrency helper; preserves output order and lets active workers
 // settle on error before rejecting so caller cleanup in `finally` is race-free.
-async function mapConcurrent(items, limit, fn) {
+async function mapConcurrent(items, limit, fn, signal = undefined) {
   if (!items.length) return [];
+  if (signal && signal.aborted) throw makeAbortError();
   const cap = Math.max(1, Math.min(limit || 1, items.length));
   const results = new Array(items.length);
   let nextIdx = 0;
   let firstErr = null;
   const worker = async () => {
     while (!firstErr) {
+      if (signal && signal.aborted) {
+        firstErr = makeAbortError();
+        break;
+      }
       const idx = nextIdx++;
       if (idx >= items.length) break;
       try {
@@ -321,15 +355,16 @@ async function mapConcurrent(items, limit, fn) {
 }
 
 // Extract `nFrames` contiguous preview frames from `t` at `fps` in a single ffmpeg pass.
-async function extractVideoPreviewFrames(realPath, t, w, h, fps, nFrames, outTmp, decoder, fit = 'contain') {
+async function extractVideoPreviewFrames(realPath, t, w, h, fps, nFrames, outTmp, decoder, fit = 'contain', signal = undefined) {
+  if (signal && signal.aborted) throw makeAbortError();
   const seek = Math.max(0, t);
   const singleFile = `${outTmp}.p0`;
   const extractFallbackFrame = async () => {
     try {
-      await extractVideoFrame(realPath, seek, w, h, singleFile, decoder, fit);
+      await extractVideoFrame(realPath, seek, w, h, singleFile, decoder, fit, signal);
     } catch (err) {
-      if (seek <= 0) throw err;
-      await extractVideoFrame(realPath, Math.max(0, seek - 0.5), w, h, singleFile, decoder, fit);
+      if (seek <= 0 || (signal && signal.aborted) || isAbortErr(err)) throw err;
+      await extractVideoFrame(realPath, Math.max(0, seek - 0.5), w, h, singleFile, decoder, fit, signal);
     }
     return fsp.readFile(singleFile);
   };
@@ -362,13 +397,14 @@ async function extractVideoPreviewFrames(realPath, t, w, h, fps, nFrames, outTmp
         '-c:v', 'libwebp',
         '-f', 'image2',
         pattern,
-      ], { timeout: 60000 }, (err) => err ? reject(err) : resolve());
+      ], { timeout: 60000, ...(signal ? { signal } : {}) }, (err) => err ? reject(err) : resolve());
     });
     const entries = await fsp.readdir(dir);
     createdFiles = entries
       .filter((name) => name.startsWith(prefix) && name.endsWith('.webp'))
       .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
       .map((name) => path.join(dir, name));
+    if (signal && signal.aborted) throw makeAbortError();
     const bufs = [];
     for (const f of createdFiles) {
       bufs.push(await fsp.readFile(f));
@@ -385,14 +421,14 @@ async function extractVideoPreviewFrames(realPath, t, w, h, fps, nFrames, outTmp
 }
 
 // Extract discrete timestamped frames in parallel (bounded per job across CPUS).
-async function extractVideoFramesParallel(realPath, times, w, h, outTmp, tag, decoder, fit = 'contain') {
+async function extractVideoFramesParallel(realPath, times, w, h, outTmp, tag, decoder, fit = 'contain', signal = undefined) {
   const concurrency = Math.max(1, Math.ceil(CPUS / Math.max(1, activeJobs)));
   try {
     return await mapConcurrent(times, concurrency, async (ts, i) => {
       const f = `${outTmp}.${tag}${i}`;
-      await extractVideoFrame(realPath, ts, w, h, f, decoder, fit);
+      await extractVideoFrame(realPath, ts, w, h, f, decoder, fit, signal);
       return fsp.readFile(f);
-    });
+    }, signal);
   } finally {
     for (let i = 0; i < times.length; i++) {
       await fsp.unlink(`${outTmp}.${tag}${i}`).catch(() => {});
@@ -404,15 +440,17 @@ async function extractVideoFramesParallel(realPath, times, w, h, outTmp, tag, de
 // (matches the legacy AnimatedVideoThumbnail: -ss 1 -t 3 -vf fps=10 -loop 0).
 // Frames are assembled in Node (buildAnimatedWebP) — ffmpeg's webp muxer (v8) uses
 // delta-frames/partial ANMF chunks with merged delays, which is inconsistent.
-async function makeVideoPreview(realPath, w, h, t, d, fps, outTmp, decoder, fit = 'contain') {
+async function makeVideoPreview(realPath, w, h, t, d, fps, outTmp, decoder, fit = 'contain', signal = undefined) {
   const nFrames = Math.max(1, Math.round(fps * d));
-  const bufs = await extractVideoPreviewFrames(realPath, t, w, h, fps, nFrames, outTmp, decoder, fit);
+  const bufs = await extractVideoPreviewFrames(realPath, t, w, h, fps, nFrames, outTmp, decoder, fit, signal);
+  if (signal && signal.aborted) throw makeAbortError();
   const anim = await buildAnimatedWebP(bufs, bufs.map(() => Math.round(1000 / fps)));
   await fsp.writeFile(outTmp, anim);
 }
 
 // Extract a single still frame to a file (helper for slideshow)
-async function extractVideoFrame(realPath, ts, w, h, outFile, decoder, fit = 'contain') {
+async function extractVideoFrame(realPath, ts, w, h, outFile, decoder, fit = 'contain', signal = undefined) {
+  if (signal && signal.aborted) throw makeAbortError();
   const decArgs = decoder ? ['-hwaccel', decoder] : [];   // 'drm' = stateless V4L2 (Pi 5 HEVC)
   const vf = fit === 'cover'
     ? `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`
@@ -428,15 +466,16 @@ async function extractVideoFrame(realPath, ts, w, h, outFile, decoder, fit = 'co
       '-q:v', '4',
       '-f', 'webp',
       outFile,
-    ], { timeout: 60000 }, (err) => err ? reject(err) : resolve());
+    ], { timeout: 60000, ...(signal ? { signal } : {}) }, (err) => err ? reject(err) : resolve());
   });
 }
 
 // Slideshow: `mode=slideshow` — animated WebP with N frames. Either `interval`
 // (one frame every N seconds) or `count` (N frames evenly spaced over the video).
 // Each frame is shown for 1 second.
-async function makeVideoSlideshow(realPath, w, h, times, outTmp, decoder, fit = 'contain') {
-  const frames = await extractVideoFramesParallel(realPath, times, w, h, outTmp, 'f', decoder, fit);
+async function makeVideoSlideshow(realPath, w, h, times, outTmp, decoder, fit = 'contain', signal = undefined) {
+  const frames = await extractVideoFramesParallel(realPath, times, w, h, outTmp, 'f', decoder, fit, signal);
+  if (signal && signal.aborted) throw makeAbortError();
   const anim = await buildAnimatedWebP(frames, frames.map(() => 1000));  // 1s per frame
   await fsp.writeFile(outTmp, anim);
 }
@@ -444,10 +483,12 @@ async function makeVideoSlideshow(realPath, w, h, times, outTmp, decoder, fit = 
 // Mix: `mode=mix` — animated preview (t..t+d at fps) followed by a slideshow of the
 // remaining video (count evenly spaced frames, or one frame every interval seconds).
 // Preview frames are shown at 1/fps s each, slideshow frames for 1 s each.
-async function makeVideoMix(realPath, w, h, t, d, fps, times, outTmp, decoder, fit = 'contain') {
+async function makeVideoMix(realPath, w, h, t, d, fps, times, outTmp, decoder, fit = 'contain', signal = undefined) {
   const nPrev = Math.max(1, Math.round(fps * d));
-  const prevBufs = await extractVideoPreviewFrames(realPath, t, w, h, fps, nPrev, outTmp, decoder, fit);
-  const slideBufs = await extractVideoFramesParallel(realPath, times, w, h, outTmp, 's', decoder, fit);
+  const prevBufs = await extractVideoPreviewFrames(realPath, t, w, h, fps, nPrev, outTmp, decoder, fit, signal);
+  if (signal && signal.aborted) throw makeAbortError();
+  const slideBufs = await extractVideoFramesParallel(realPath, times, w, h, outTmp, 's', decoder, fit, signal);
+  if (signal && signal.aborted) throw makeAbortError();
   const frames = [
     ...prevBufs.map((buf) => ({ buf, dur: 1000 / fps })),
     ...slideBufs.map((buf) => ({ buf, dur: 1000 })),
@@ -541,7 +582,7 @@ function stripWebpContainer(buf) {
 // parallel, the rest wait in a FIFO queue. Images are cheap — they bypass it.
 const DEFAULT_MAX_JOBS = Math.max(1, Math.min(8, CPUS));
 const MAX_JOBS = Math.max(1, parseInt(process.env.THUMBD_MAX_JOBS || String(DEFAULT_MAX_JOBS), 10) || DEFAULT_MAX_JOBS);
-const DEFAULT_MAX_IMG_JOBS = Math.max(1, Math.min(8, CPUS));
+const DEFAULT_MAX_IMG_JOBS = Math.max(4, Math.min(16, CPUS * 2));
 const MAX_IMG_JOBS = Math.max(1, parseInt(process.env.THUMBD_MAX_IMG_JOBS || String(DEFAULT_MAX_IMG_JOBS), 10) || DEFAULT_MAX_IMG_JOBS);
 let activeJobs = 0;
 const jobQueue = [];
@@ -640,9 +681,27 @@ function startStatsReporter(intervalSec) {
 }
 
 function withJobLock(fn, hooks = null) {
+  const signal = hooks && hooks.signal ? hooks.signal : null;
+  if (signal && signal.aborted) {
+    return Promise.reject(makeAbortError());
+  }
   return new Promise((resolve, reject) => {
     const enqueuedAt = Date.now();
+    let onAbort = null;
+    const pump = () => {
+      const next = jobQueue.shift();
+      if (next) next();
+    };
     const run = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+      if (signal && signal.aborted) {
+        reject(makeAbortError());
+        pump();
+        return;
+      }
       activeJobs++;
       bumpPeak('peakJobs', activeJobs);
       const waitMs = Date.now() - enqueuedAt;
@@ -655,13 +714,17 @@ function withJobLock(fn, hooks = null) {
         (e) => { activeJobs--; pump(); reject(e); }
       );
     };
-    const pump = () => {
-      const next = jobQueue.shift();
-      if (next) next();
-    };
     if (activeJobs < MAX_JOBS) {
       run();
     } else {
+      if (signal) {
+        onAbort = () => {
+          const idx = jobQueue.indexOf(run);
+          if (idx !== -1) jobQueue.splice(idx, 1);
+          reject(makeAbortError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       jobQueue.push(run);
       bumpPeak('peakQueue', jobQueue.length);
       if (hooks && typeof hooks.onQueued === 'function') {
@@ -671,22 +734,50 @@ function withJobLock(fn, hooks = null) {
   });
 }
 
-function withImageLock(fn) {
+function withImageLock(fn, hooks = null) {
+  const signal = hooks && hooks.signal ? hooks.signal : null;
+  if (signal && signal.aborted) {
+    return Promise.reject(makeAbortError());
+  }
   return new Promise((resolve, reject) => {
+    const enqueuedAt = Date.now();
+    let onAbort = null;
+    const pump = () => {
+      const next = imgQueue.shift();
+      if (next) next();
+    };
     const run = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+      if (signal && signal.aborted) {
+        reject(makeAbortError());
+        pump();
+        return;
+      }
       activeImgJobs++;
+      const waitMs = Date.now() - enqueuedAt;
+      if (waitMs > stats.maxWaitMs) stats.maxWaitMs = waitMs;
+      if (hooks && typeof hooks.onStart === 'function') {
+        hooks.onStart({ waitMs, activeImgJobs, queueLen: imgQueue.length, maxImgJobs: MAX_IMG_JOBS });
+      }
       fn().then(
         (v) => { activeImgJobs--; pump(); resolve(v); },
         (e) => { activeImgJobs--; pump(); reject(e); }
       );
     };
-    const pump = () => {
-      const next = imgQueue.shift();
-      if (next) next();
-    };
     if (activeImgJobs < MAX_IMG_JOBS) {
       run();
     } else {
+      if (signal) {
+        onAbort = () => {
+          const idx = imgQueue.indexOf(run);
+          if (idx !== -1) imgQueue.splice(idx, 1);
+          reject(makeAbortError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       imgQueue.push(run);
     }
   });
@@ -706,6 +797,9 @@ async function handle(req, res) {
   stats.reqs++;
   bumpPeak('peakInFlight', inFlight);
 
+  const ac = new AbortController();
+  const signal = ac.signal;
+
   let released = false;
   const releaseInFlight = () => {
     if (released) return;
@@ -717,6 +811,7 @@ async function handle(req, res) {
     const aborted = !res.writableEnded;
     releaseInFlight();
     if (aborted) {
+      ac.abort();
       stats.aborted++;
       logWarn(
         `client_aborted ep=${u.pathname} elapsed_ms=${Date.now() - startMs} ` +
@@ -758,6 +853,7 @@ async function handle(req, res) {
     const dFile = path.join(CACHE_DIR, dKey.slice(0, 2), dKey + '.json');
     try {
       const cached = await fsp.readFile(dFile, 'utf8');
+      if (signal.aborted || res.writableEnded) return;
       stats.probeHit++;
       logDebug(`probe ep=/duration src=cache ms=${Date.now() - startMs} inflight=${inFlight} path=${safeVal(dReal)}`);
       return send(res, 200, cached, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=604800' });
@@ -767,14 +863,16 @@ async function handle(req, res) {
     bumpPeak('peakProbes', activeProbes);
     let dInfo;
     try {
-      dInfo = await probeVideo(dReal);
+      dInfo = await probeVideo(dReal, signal);
     } finally {
       activeProbes = Math.max(0, activeProbes - 1);
     }
+    if (signal.aborted || res.writableEnded) return;
     const dur = (dInfo && dInfo.duration !== null) ? dInfo.duration : 0;
     const body = JSON.stringify({ duration: dur });
     await fsp.mkdir(path.dirname(dFile), { recursive: true }).catch(() => {});
     await fsp.writeFile(dFile, body).catch(() => {});
+    if (signal.aborted || res.writableEnded) return;
     logInfo(`probe ep=/duration src=probed ms=${Date.now() - startMs} duration=${dur}s inflight=${inFlight} probes=${activeProbes} path=${safeVal(dReal)}`);
     return send(res, 200, body, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=604800' });
   }
@@ -793,6 +891,7 @@ async function handle(req, res) {
     const mFile = path.join(CACHE_DIR, mKey.slice(0, 2), mKey + '.json');
     try {
       const cached = await fsp.readFile(mFile, 'utf8');
+      if (signal.aborted || res.writableEnded) return;
       stats.probeHit++;
       logDebug(`probe ep=/dimensions src=cache ms=${Date.now() - startMs} inflight=${inFlight} path=${safeVal(mReal)}`);
       return send(res, 200, cached, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=604800' });
@@ -802,10 +901,11 @@ async function handle(req, res) {
     bumpPeak('peakProbes', activeProbes);
     let mInfo;
     try {
-      mInfo = await probeMediaDimensions(mReal);
+      mInfo = await probeMediaDimensions(mReal, signal);
     } finally {
       activeProbes = Math.max(0, activeProbes - 1);
     }
+    if (signal.aborted || res.writableEnded) return;
     const rw = (mInfo && mInfo.width) || 0;
     const rh = (mInfo && mInfo.height) || 0;
     const rrot = (mInfo && mInfo.rotation) || 0;
@@ -819,6 +919,7 @@ async function handle(req, res) {
       await fsp.mkdir(path.dirname(mFile), { recursive: true }).catch(() => {});
       await fsp.writeFile(mFile, mBody).catch(() => {});
     }
+    if (signal.aborted || res.writableEnded) return;
     logInfo(`probe ep=/dimensions src=probed ms=${Date.now() - startMs} dims=${rw}x${rh} rot=${rrot} inflight=${inFlight} probes=${activeProbes} path=${safeVal(mReal)}`);
     return send(res, 200, mBody, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=604800' });
   }
@@ -860,6 +961,7 @@ async function handle(req, res) {
   if (!noCache) {
     try {
       const st = await fsp.stat(cp);
+      if (signal.aborted || res.writableEnded) return;
       stats.thumbHit++;
       const hitMs = Date.now() - startMs;
       const outKb = Math.round(st.size / 1024);
@@ -895,19 +997,23 @@ async function handle(req, res) {
       // cold grid fills instantly with stills while the animated mixes queue up
       // behind them (progressive thumbnail UX — see xplorer thumb-progressive.js).
       const run = async () => {
+        if (signal.aborted) throw makeAbortError();
         const workStart = Date.now();
-        const info = await probeVideo(real);
+        const info = await probeVideo(real, signal);
+        if (signal.aborted) throw makeAbortError();
         const v4l2 = await getV4l2Available();
+        if (signal.aborted) throw makeAbortError();
         const decoder = pickDecoder(info ? info.codec : null, v4l2);
         usedDec = decoder || 'sw';
         const dur = info ? info.duration : null;
         // clamp seek time for long videos (still/preview only)
         const seek = (dur !== null && t > dur) ? Math.max(0, Math.min(VIDEO_MAX_SEC, dur / 2)) : t;
         const generate = async (dec) => {
+        if (signal.aborted) throw makeAbortError();
         if (mode === 'preview') {
           // clamp the preview window to the video end (short videos, ts >= dur fails)
           const dEff = dur !== null ? Math.max(0.05, Math.min(d, dur - seek)) : d;
-          await makeVideoPreview(real, w, h, seek, dEff, fps, outTmp, dec, fit);
+          await makeVideoPreview(real, w, h, seek, dEff, fps, outTmp, dec, fit, signal);
         } else if (mode === 'slideshow' || mode === 'mix') {
           // build the frame timestamps: interval (every N s) or count (N evenly spaced)
           let times;
@@ -932,17 +1038,18 @@ async function handle(req, res) {
             }
           }
           if (mode === 'mix') {
-            await makeVideoMix(real, w, h, seek, dEff, fps, times, outTmp, dec, fit);
+            await makeVideoMix(real, w, h, seek, dEff, fps, times, outTmp, dec, fit, signal);
           } else {
-            await makeVideoSlideshow(real, w, h, times, outTmp, dec, fit);
+            await makeVideoSlideshow(real, w, h, times, outTmp, dec, fit, signal);
           }
         } else {
-          await makeVideoThumb(real, w, h, seek, outTmp, dec, fit);
+          await makeVideoThumb(real, w, h, seek, outTmp, dec, fit, signal);
         }
       };
       try {
         await generate(decoder);
       } catch (hwErr) {
+        if (signal.aborted || isAbortErr(hwErr)) throw hwErr;
         if (decoder) {
           // HW decode failed (e.g. codec details) → software retry
           usedDec = 'sw-fallback';
@@ -964,6 +1071,7 @@ async function handle(req, res) {
         stats.thumbGenStill++;
       } else {
         await withJobLock(run, {
+          signal,
           onQueued: ({ queueLen }) => {
             const msg = `thumb queued mode=${mode} active=${activeJobs}/${MAX_JOBS} queue=${queueLen} inflight=${inFlight} path=${safeVal(real)}`;
             if (queueLen >= MAX_JOBS * 2) logWarn(msg);
@@ -979,13 +1087,20 @@ async function handle(req, res) {
         bumpPeak('peakImg', activeImages);
         const workStart = Date.now();
         try {
-          return await makeImageThumb(real, w, h, outTmp, fit);
+          return await makeImageThumb(real, w, h, outTmp, fit, signal);
         } finally {
           workMs = Date.now() - workStart;
           activeImages = Math.max(0, activeImages - 1);
         }
+      }, {
+        signal,
+        onStart: ({ waitMs: wms }) => { waitMs = wms; },
       });
       stats.thumbGenImg++;
+    }
+    if (signal.aborted || res.writableEnded) {
+      await fsp.unlink(outTmp).catch(() => {});
+      return;
     }
     // Retry rename if directory was removed between mkdir and rename
     let renamed = false;
@@ -1011,10 +1126,14 @@ async function handle(req, res) {
     }
   } catch (e) {
     await fsp.unlink(outTmp).catch(() => {});
+    if (signal.aborted || isAbortErr(e) || res.writableEnded) {
+      return;
+    }
     stats.errors++;
     logError(`thumb status=500 kind=${isVideo ? 'video' : 'image'} mode=${isVideo ? mode : 'img'} wait_ms=${waitMs} total_ms=${Date.now() - startMs} inflight=${inFlight} jobs=${activeJobs}/${MAX_JOBS} queue=${jobQueue.length} path=${safeVal(real)} err=${safeVal(e.message)}`);
     return send(res, 500, 'thumbnail failed: ' + e.message);
   }
+  if (signal.aborted || res.writableEnded) return;
 
   const st = await fsp.stat(cp);
   const totalMs = Date.now() - startMs;
@@ -1047,7 +1166,7 @@ async function main() {
   const uvPool = process.env.UV_THREADPOOL_SIZE || 4;
   logInfo(
     `thumbd start port=${PORT} roots=${ROOTS.join(',')} cache=${CACHE_DIR} ` +
-    `max_jobs=${MAX_JOBS} max_img_jobs=${MAX_IMG_JOBS} sharp_concurrency=${sharpConc} uv_threadpool=${uvPool} ` +
+    `max_jobs=${MAX_JOBS} max_img_jobs=${MAX_IMG_JOBS} sharp_concurrency=${sharpConc} webp_effort=${WEBP_EFFORT} uv_threadpool=${uvPool} ` +
     `max_src_mb=${MAX_SRC_MB} video_max_sec=${VIDEO_MAX_SEC} ` +
     `v4l2=${V4L2 || 'off'} v4l2_available=${hw} log_level=${levelName(logLevel)} ` +
     `stats_interval_s=${STATS_INTERVAL_SEC} cpus=${CPUS}`
@@ -1070,5 +1189,5 @@ module.exports = {
   buildAnimatedWebP, stripWebpContainer, extractVideoFrame, extractVideoPreviewFrames,
   extractVideoFramesParallel, mapConcurrent, withJobLock, withImageLock,
   parseLogLevel, setLogLevel, getLogLevel, getStatsSnapshot, resetStats, formatStatsLine,
-  setRoots, ROOTS, CACHE_DIR, TOKEN, PORT, CPUS, MAX_JOBS, MAX_IMG_JOBS,
+  setRoots, ROOTS, CACHE_DIR, TOKEN, PORT, CPUS, MAX_JOBS, MAX_IMG_JOBS, WEBP_EFFORT,
 };
