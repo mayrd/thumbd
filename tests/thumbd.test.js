@@ -736,3 +736,76 @@ test('withImageLock rejects queued job immediately on AbortSignal without invoki
   await Promise.all(activeHolders);
   assert.equal(invoked, false);
 });
+
+test('GET /probe returns unified dimensions + duration and shares cache with /dimensions and /duration', async () => {
+  thumbd.resetStats();
+  const r = await get(`/probe?path=${encodeURIComponent('test.mp4')}`, { 'X-Thumb-Token': 'testtoken123' });
+  assert.equal(r.status, 200, r.body.toString().slice(0, 200));
+  const body = JSON.parse(r.body.toString());
+  assert.equal(body.width, 64);
+  assert.equal(body.height, 48);
+  assert.equal(body.rotation, 0);
+  assert.ok(Math.abs(body.duration - 12) < 1, `expected ~12s, got ${body.duration}`);
+
+  thumbd.resetStats();
+  const rDim = await get(`/dimensions?path=${encodeURIComponent('test.mp4')}`, { 'X-Thumb-Token': 'testtoken123' });
+  const rDur = await get(`/duration?path=${encodeURIComponent('test.mp4')}`, { 'X-Thumb-Token': 'testtoken123' });
+  assert.equal(rDim.status, 200);
+  assert.equal(rDur.status, 200);
+  const snap = thumbd.getStatsSnapshot();
+  assert.equal(snap.probeMiss, 0, `expected 0 probe misses after /probe warmed cache, got ${snap.probeMiss}`);
+  assert.equal(snap.probeHit, 2);
+});
+
+test('runSingleFlight deduplicates concurrent callers and preserves shared work when one waiter aborts', async () => {
+  const inflight = new Map();
+  let calls = 0;
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+
+  const p1 = thumbd.runSingleFlight(inflight, 'k1', async (sig) => {
+    calls++;
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sig.aborted, false);
+    return 'shared-result';
+  }, ac1.signal);
+
+  const p2 = thumbd.runSingleFlight(inflight, 'k1', async () => {
+    calls++;
+    return 'should-not-run';
+  }, ac2.signal);
+
+  ac1.abort();
+  await assert.rejects(p1, (err) => err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  const res2 = await p2;
+  assert.equal(res2, 'shared-result');
+  assert.equal(calls, 1);
+  assert.equal(inflight.size, 0);
+});
+
+test('withStillLock bounds concurrent still jobs to MAX_STILL_JOBS', async () => {
+  let running = 0;
+  let maxRunning = 0;
+  const total = thumbd.MAX_STILL_JOBS + 3;
+  const jobs = Array.from({ length: total }, () => thumbd.withStillLock(async () => {
+    running++;
+    maxRunning = Math.max(maxRunning, running);
+    await new Promise((r) => setTimeout(r, 20));
+    running--;
+  }));
+  await Promise.all(jobs);
+  assert.ok(maxRunning <= thumbd.MAX_STILL_JOBS, `expected max ${thumbd.MAX_STILL_JOBS}, got ${maxRunning}`);
+  assert.ok(maxRunning >= 1);
+});
+
+test('parseWebpDimsSync reads dimensions from lossy (VP8) and lossless (VP8L) WebP buffers', async () => {
+  const lossy = await sharp({ create: { width: 42, height: 24, channels: 3, background: { r: 10, g: 20, b: 30 } } })
+    .webp({ quality: 80 })
+    .toBuffer();
+  assert.deepEqual(thumbd.parseWebpDimsSync(lossy), { width: 42, height: 24 });
+
+  const lossless = await sharp({ create: { width: 31, height: 19, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } } })
+    .webp({ lossless: true })
+    .toBuffer();
+  assert.deepEqual(thumbd.parseWebpDimsSync(lossless), { width: 31, height: 19 });
+});
