@@ -28,6 +28,7 @@ let server;
 let baseUrl;
 let testImage;   // test image path inside the root
 let testVideo;   // test video path inside the root
+let testAvi;     // test AVI video path inside the root (HLS transcoding)
 let shortVideo;  // SHORT video (2s) — regression: mix/preview used to seek past the end → 500
 let rotatedVideo; // video with a 90° display matrix (phone-style portrait recording)
 
@@ -48,6 +49,19 @@ before(async () => {
       '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
       '-t', '12', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
       testVideo,
+    ], { timeout: 90000 }, (err) => err ? reject(err) : resolve());
+  });
+
+  // Generate a test AVI video — 12s color bars, MPEG-4 + PCM (built-in codecs)
+  testAvi = path.join(ROOT, 'test.avi');
+  await new Promise((resolve, reject) => {
+    const { execFile } = require('node:child_process');
+    execFile('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc2=s=64x48:d=12:r=10',
+      '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
+      '-t', '12', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le',
+      testAvi,
     ], { timeout: 90000 }, (err) => err ? reject(err) : resolve());
   });
 
@@ -96,6 +110,7 @@ before(async () => {
 });
 
 after(() => {
+  thumbd.stopAllHlsSessions();
   if (server) server.close();
   fs.rmSync(TMP, { recursive: true, force: true });
 });
@@ -808,4 +823,104 @@ test('parseWebpDimsSync reads dimensions from lossy (VP8) and lossless (VP8L) We
     .webp({ lossless: true })
     .toBuffer();
   assert.deepEqual(thumbd.parseWebpDimsSync(lossless), { width: 31, height: 19 });
+});
+
+// ---------- Unit & Integration: on-demand VOD HLS ----------
+test('computeHlsSegments and buildHlsVodPlaylist handle exact, padding, tail, short, and invalid durations', () => {
+  assert.deepEqual(thumbd.computeHlsSegments(12, 4), [
+    { idx: 0, dur: 4 },
+    { idx: 1, dur: 4 },
+    { idx: 2, dur: 4 },
+  ]);
+  const padded = thumbd.computeHlsSegments(12.08, 4);
+  assert.equal(padded.length, 3);
+  assert.ok(Math.abs(padded[2].dur - 4.08) < 1e-6);
+
+  const tail = thumbd.computeHlsSegments(13.5, 4);
+  assert.equal(tail.length, 4);
+  assert.ok(Math.abs(tail[3].dur - 1.5) < 1e-6);
+
+  assert.deepEqual(thumbd.computeHlsSegments(2, 4), [{ idx: 0, dur: 2 }]);
+  assert.deepEqual(thumbd.computeHlsSegments(0, 4), []);
+  assert.deepEqual(thumbd.computeHlsSegments(-5, 4), []);
+  assert.equal(thumbd.buildHlsVodPlaylist(0, 4), null);
+  assert.equal(thumbd.buildHlsVodPlaylist(NaN, 4), null);
+
+  const m3u8 = thumbd.buildHlsVodPlaylist(12, 4);
+  assert.match(m3u8, /^#EXTM3U\n/);
+  assert.match(m3u8, /#EXT-X-PLAYLIST-TYPE:VOD/);
+  assert.match(m3u8, /#EXT-X-TARGETDURATION:6/);
+  assert.match(m3u8, /seg_00000\.ts\n/);
+  assert.match(m3u8, /seg_00001\.ts\n/);
+  assert.match(m3u8, /seg_00002\.ts\n/);
+  assert.match(m3u8, /#EXT-X-ENDLIST\n$/);
+});
+
+test('buildHlsFfmpegArgs builds expected args for start=0 and seek with hwaccel', () => {
+  const args0 = thumbd.buildHlsFfmpegArgs('/data/a.avi', '/cache/hls/k1', 0, 4, null);
+  assert.equal(args0.includes('-ss'), false);
+  assert.equal(args0.includes('-output_ts_offset'), false);
+  assert.equal(args0.includes('-hwaccel'), false);
+  assert.equal(args0[args0.indexOf('-force_key_frames') + 1], 'expr:gte(t,4+n_forced*4)');
+  assert.equal(args0[args0.indexOf('-hls_time') + 1], '3.5');
+  assert.equal(args0[args0.indexOf('-max_muxing_queue_size') + 1], '1024');
+  assert.equal(args0[args0.indexOf('-start_number') + 1], '0');
+
+  const argsSeek = thumbd.buildHlsFfmpegArgs('/data/b.mkv', '/cache/hls/k2', 5, 4, 'drm');
+  assert.equal(argsSeek[argsSeek.indexOf('-ss') + 1], '20');
+  assert.equal(argsSeek[argsSeek.indexOf('-hwaccel') + 1], 'drm');
+  assert.equal(argsSeek[argsSeek.indexOf('-output_ts_offset') + 1], '20');
+  assert.equal(argsSeek[argsSeek.indexOf('-start_number') + 1], '5');
+});
+
+test('HLS endpoints enforce auth, root containment, media type, and HTTP methods', async () => {
+  const rNoAuth = await get(`/hls/playlist.m3u8?path=${encodeURIComponent('test.avi')}`);
+  assert.equal(rNoAuth.status, 401);
+
+  const rOutside = await get(`/hls/playlist.m3u8?path=${encodeURIComponent('/etc/passwd')}`, { 'X-Thumb-Token': 'testtoken123' });
+  assert.equal(rOutside.status, 403);
+
+  const rImg = await get(`/hls/playlist.m3u8?path=${encodeURIComponent('test.png')}`, { 'X-Thumb-Token': 'testtoken123' });
+  assert.equal(rImg.status, 415);
+
+  const rStopGet = await get(`/hls/stop?path=${encodeURIComponent('test.avi')}`, { 'X-Thumb-Token': 'testtoken123' });
+  assert.equal(rStopGet.status, 405);
+});
+
+test('HLS playlist, segment transcoding, cache hit, seek, validation, and stop for AVI', async () => {
+  const auth = { 'X-Thumb-Token': 'testtoken123' };
+  const rPl = await get(`/hls/playlist.m3u8?path=${encodeURIComponent('test.avi')}`, auth);
+  assert.equal(rPl.status, 200, rPl.body.toString().slice(0, 200));
+  assert.match(String(rPl.headers['content-type'] || ''), /application\/vnd\.apple\.mpegurl/);
+  const m3u8 = rPl.body.toString('utf8');
+  assert.match(m3u8, /#EXTM3U/);
+  assert.match(m3u8, /#EXT-X-PLAYLIST-TYPE:VOD/);
+  assert.match(m3u8, /seg_00000\.ts/);
+  assert.match(m3u8, /seg_00001\.ts/);
+  assert.match(m3u8, /seg_00002\.ts/);
+  assert.match(m3u8, /#EXT-X-ENDLIST/);
+
+  const rSeg0 = await get(`/hls/segment?path=${encodeURIComponent('test.avi')}&idx=0`, auth);
+  assert.equal(rSeg0.status, 200, rSeg0.body.toString().slice(0, 200));
+  assert.equal(rSeg0.headers['content-type'], 'video/mp2t');
+  assert.ok(rSeg0.body.length > 0 && rSeg0.body[0] === 0x47, 'expected MPEG-TS sync byte 0x47');
+
+  const rSeg0Cached = await get(`/hls/segment?path=${encodeURIComponent('test.avi')}&idx=0`, auth);
+  assert.equal(rSeg0Cached.status, 200);
+  assert.equal(rSeg0Cached.headers['x-hls-source'], 'cache');
+
+  const rSeg2 = await get(`/hls/segment?path=${encodeURIComponent('test.avi')}&idx=2`, auth);
+  assert.equal(rSeg2.status, 200, rSeg2.body.toString().slice(0, 200));
+  assert.ok(rSeg2.body.length > 0 && rSeg2.body[0] === 0x47, 'expected MPEG-TS sync byte 0x47 for seek segment');
+
+  const rOob = await get(`/hls/segment?path=${encodeURIComponent('test.avi')}&idx=999`, auth);
+  assert.equal(rOob.status, 404);
+  const rBadAbc = await get(`/hls/segment?path=${encodeURIComponent('test.avi')}&idx=abc`, auth);
+  assert.equal(rBadAbc.status, 400);
+  const rBadNeg = await get(`/hls/segment?path=${encodeURIComponent('test.avi')}&idx=-1`, auth);
+  assert.equal(rBadNeg.status, 400);
+
+  const rStop = await post(`/hls/stop?path=${encodeURIComponent('test.avi')}`, auth);
+  assert.equal(rStop.status, 200);
+  assert.deepEqual(JSON.parse(rStop.body.toString('utf8')), { ok: true });
 });

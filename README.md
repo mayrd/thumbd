@@ -75,11 +75,24 @@ file permissions on the mounted media folders work without chmod gymnastics.
 ## API
 
 ```
-GET /thumb?path=<absolute path>&w=320&h=320&t=1
-GET /duration?path=<absolute path>     -> {"duration": 12.34}
-GET /dimensions?path=<absolute path>   -> {"width": 1080, "height": 1920, "rotation": 90}
-GET /health
+GET  /thumb?path=<absolute path>&w=320&h=320&t=1
+GET  /duration?path=<absolute path>         -> {"duration": 12.34}
+GET  /dimensions?path=<absolute path>       -> {"width": 1080, "height": 1920, "rotation": 90}
+GET  /hls/playlist.m3u8?path=<absolute path> -> VOD HLS playlist (application/vnd.apple.mpegurl)
+GET  /hls/segment?path=<absolute path>&idx=<N> -> MPEG-TS segment (video/mp2t)
+POST /hls/stop?path=<absolute path>         -> {"ok": true}
+GET  /health
 ```
+
+### On-demand VOD HLS endpoints
+
+For browser-incompatible video containers (such as `.avi`, `.wmv`, `.asf`, `.flv`, `.mpg`, `.mpeg`) or codec fallbacks, `thumbd` transcodes videos on demand into temporary H.264/AAC MPEG-TS HLS segments under `<THUMBD_CACHE>/hls/<key>`:
+
+- **`GET /hls/playlist.m3u8?path=<abs>`** — Probes duration via ffprobe and returns a complete `#EXT-X-PLAYLIST-TYPE:VOD` manifest (`#EXT-X-ENDLIST`) so players can seek immediately across the full timeline. Falls back to an `ffmpeg`-generated event playlist if duration cannot be probed.
+- **`GET /hls/segment?path=<abs>&idx=<N>`** — Serves segment `N` (`X-HLS-Source: cache|transcoded`), spawning or seeking a rolling `ffmpeg` worker as needed. Uses forced keyframes aligned to `THUMBD_HLS_SEG_SEC` and `-output_ts_offset` for seamless seeking.
+- **`POST /hls/stop?path=<abs>`** — Stops active HLS transcoding worker(s) for the file when playback closes.
+
+All `/hls/*` endpoints enforce the same `/data` realpath whitelist and `X-Thumb-Token` header auth (when `THUMBD_TOKEN` is set) as `/thumb`. Temporary segment directories are cleaned up lazily after `THUMBD_HLS_TTL_SEC` and wiped on startup.
 
 ### Metadata endpoints
 
@@ -127,6 +140,13 @@ cached forever (duration/dimensions of a file never change):
 | `UV_THREADPOOL_SIZE` | `16` *(Docker)* | Node libuv worker pool size for `sharp` + async filesystem I/O |
 | `THUMBD_LOG_LEVEL` | `info` | Log verbosity: `off` (`0`), `error` (`1`), `warn` (`2`), `info` (`3`), `debug`/`all` (`4`) |
 | `THUMBD_STATS_INTERVAL_SEC` | `30` | Interval in seconds for periodic `stats` summary lines (`0` disables; silent when idle) |
+| `THUMBD_HLS_SEG_SEC` | `4` | Target HLS segment duration in seconds (`2`–`10`) |
+| `THUMBD_HLS_TTL_SEC` | `600` | Retention time in seconds before idle HLS segment directories are removed (min `30`) |
+| `THUMBD_HLS_IDLE_SEC` | `30` | Idle time in seconds before a background HLS `ffmpeg` worker is stopped (min `10`) |
+| `THUMBD_HLS_MAX_SESSIONS` | `2` | Max concurrent active HLS `ffmpeg` workers (oldest idle worker is evicted first) |
+| `THUMBD_HLS_MAX_AHEAD` | `20` | Max segments a worker transcodes ahead of the last requested segment before pausing |
+| `THUMBD_HLS_PRESET` | `veryfast` | `libx264` encoding preset for HLS transcoding |
+| `THUMBD_HLS_CRF` | `23` | `libx264` CRF quality for HLS transcoding (`15`–`35`) |
 
 ### Logging & concurrency tuning
 
