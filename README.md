@@ -145,8 +145,10 @@ cached forever (duration/dimensions of a file never change):
 | `THUMBD_HLS_IDLE_SEC` | `30` | Idle time in seconds before a background HLS `ffmpeg` worker is stopped (min `10`) |
 | `THUMBD_HLS_MAX_SESSIONS` | `2` | Max concurrent active HLS `ffmpeg` workers (oldest idle worker is evicted first) |
 | `THUMBD_HLS_MAX_AHEAD` | `20` | Max segments a worker transcodes ahead of the last requested segment before pausing |
-| `THUMBD_HLS_PRESET` | `veryfast` | `libx264` encoding preset for HLS transcoding |
-| `THUMBD_HLS_CRF` | `23` | `libx264` CRF quality for HLS transcoding (`15`–`35`) |
+| `THUMBD_HLS_PRESET` | `superfast` | `libx264` encoding preset for HLS transcoding |
+| `THUMBD_HLS_CRF` | `24` | `libx264` CRF quality for HLS transcoding (`15`–`35`) |
+| `THUMBD_HLS_MAX_HEIGHT` | `720` | Max short-side video height in pixels for HLS downscaling without upscaling (`240`–`2160`; `0` disables) |
+| `THUMBD_HLS_MAXRATE` | `3500k` | VBV peak video bitrate cap for HLS transcoding (`bufsize` = 2×; `250k`–`25000k`; `0` disables) |
 
 ### Logging & concurrency tuning
 

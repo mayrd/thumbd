@@ -849,6 +849,7 @@ test('computeHlsSegments and buildHlsVodPlaylist handle exact, padding, tail, sh
   const m3u8 = thumbd.buildHlsVodPlaylist(12, 4);
   assert.match(m3u8, /^#EXTM3U\n/);
   assert.match(m3u8, /#EXT-X-PLAYLIST-TYPE:VOD/);
+  assert.match(m3u8, /#EXT-X-INDEPENDENT-SEGMENTS/);
   assert.match(m3u8, /#EXT-X-TARGETDURATION:6/);
   assert.match(m3u8, /seg_00000\.ts\n/);
   assert.match(m3u8, /seg_00001\.ts\n/);
@@ -861,8 +862,20 @@ test('buildHlsFfmpegArgs builds expected args for start=0 and seek with hwaccel'
   assert.equal(args0.includes('-ss'), false);
   assert.equal(args0.includes('-output_ts_offset'), false);
   assert.equal(args0.includes('-hwaccel'), false);
+  assert.equal(args0[args0.indexOf('-fflags') + 1], '+genpts');
+  assert.equal(args0[args0.indexOf('-preset') + 1], 'superfast');
+  assert.equal(args0[args0.indexOf('-crf') + 1], '24');
+  assert.equal(args0[args0.indexOf('-profile:v') + 1], 'main');
+  assert.equal(args0[args0.indexOf('-maxrate') + 1], '3500k');
+  assert.equal(args0[args0.indexOf('-bufsize') + 1], '7000k');
+  assert.equal(args0[args0.indexOf('-flags') + 1], '+cgop');
+  assert.equal(args0[args0.indexOf('-forced-idr') + 1], '1');
+  assert.equal(args0[args0.indexOf('-af') + 1], 'aresample=async=1:min_hard_comp=0.100000:first_pts=0');
+  const vf0 = args0[args0.indexOf('-vf') + 1];
+  assert.match(vf0, /720/);
+  assert.match(vf0, /flags=bilinear/);
   assert.equal(args0[args0.indexOf('-force_key_frames') + 1], 'expr:gte(t,4+n_forced*4)');
-  assert.equal(args0[args0.indexOf('-hls_time') + 1], '3.5');
+  assert.equal(args0[args0.indexOf('-hls_time') + 1], '3.9');
   assert.equal(args0[args0.indexOf('-max_muxing_queue_size') + 1], '1024');
   assert.equal(args0[args0.indexOf('-start_number') + 1], '0');
 

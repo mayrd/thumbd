@@ -38,12 +38,33 @@ const HLS_TTL_MS = Math.max(30_000, (parseInt(process.env.THUMBD_HLS_TTL_SEC || 
 const HLS_WORKER_IDLE_MS = Math.max(10_000, (parseInt(process.env.THUMBD_HLS_IDLE_SEC || '30', 10) || 30) * 1000);
 const HLS_MAX_SESSIONS = Math.max(1, parseInt(process.env.THUMBD_HLS_MAX_SESSIONS || '2', 10) || 2);
 const HLS_MAX_AHEAD_SEGMENTS = Math.max(4, parseInt(process.env.THUMBD_HLS_MAX_AHEAD || '20', 10) || 20);
-const HLS_SEEK_THRESHOLD = 3;
+const HLS_SEEK_THRESHOLD = 6;
+const HLS_RESUME_AHEAD = Math.min(8, Math.max(2, Math.floor(HLS_MAX_AHEAD_SEGMENTS / 2)));
 const HLS_SEGMENT_TIMEOUT_MS = 45_000;
-const HLS_PRESET = (process.env.THUMBD_HLS_PRESET || 'veryfast').trim() || 'veryfast';
+const HLS_PRESET = (process.env.THUMBD_HLS_PRESET || 'superfast').trim() || 'superfast';
 const HLS_CRF = (() => {
-  const n = parseInt(process.env.THUMBD_HLS_CRF || '23', 10);
-  return Number.isFinite(n) ? Math.max(15, Math.min(35, n)) : 23;
+  const n = parseInt(process.env.THUMBD_HLS_CRF || '24', 10);
+  return Number.isFinite(n) ? Math.max(15, Math.min(35, n)) : 24;
+})();
+const HLS_MAX_HEIGHT = (() => {
+  const raw = (process.env.THUMBD_HLS_MAX_HEIGHT ?? '').trim().toLowerCase();
+  if (raw === '') return 720;
+  if (raw === '0' || raw === 'off' || raw === 'none') return 0;
+  const n = parseInt(raw, 10);
+  if (!Number.isFinite(n)) return 720;
+  if (n <= 0) return 0;
+  return Math.max(240, Math.min(2160, n));
+})();
+const HLS_MAXRATE_KBPS = (() => {
+  const raw = (process.env.THUMBD_HLS_MAXRATE ?? '').trim().toLowerCase();
+  if (raw === '') return 3500;
+  if (raw === '0' || raw === 'off' || raw === 'none') return 0;
+  const m = raw.match(/^(\d+(?:\.\d+)?)\s*([km])?$/);
+  if (!m) return 3500;
+  const val = parseFloat(m[1]);
+  const kbps = m[2] === 'm' ? val * 1000 : val;
+  if (!Number.isFinite(kbps) || kbps <= 0) return 3500;
+  return Math.max(250, Math.min(25000, Math.round(kbps)));
 })();
 
 let sharpMod = null;
@@ -892,6 +913,36 @@ function startStatsReporter(intervalSec) {
   return timer;
 }
 
+function hasActiveHlsWorker() {
+  for (const s of hlsSessions.values()) {
+    if (s.starting || (s.worker && !s.worker.exited)) return true;
+  }
+  return false;
+}
+
+function hasUrgentHlsWorker() {
+  for (const s of hlsSessions.values()) {
+    if (s.starting) return true;
+    if (s.worker && !s.worker.exited && (s.waiters.length > 0 || (s.worker.highestProducedIdx - s.lastRequestedIdx) < 4)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function effectiveMaxJobs() {
+  if (hasUrgentHlsWorker()) return 0;
+  if (hasActiveHlsWorker()) return Math.min(MAX_JOBS, 1);
+  return MAX_JOBS;
+}
+
+function drainJobQueue() {
+  while (activeJobs < effectiveMaxJobs() && jobQueue.length > 0) {
+    const next = jobQueue.shift();
+    if (next) next();
+  }
+}
+
 function withJobLock(fn, hooks = null) {
   const signal = hooks && hooks.signal ? hooks.signal : null;
   if (signal && signal.aborted) {
@@ -900,10 +951,6 @@ function withJobLock(fn, hooks = null) {
   return new Promise((resolve, reject) => {
     const enqueuedAt = Date.now();
     let onAbort = null;
-    const pump = () => {
-      const next = jobQueue.shift();
-      if (next) next();
-    };
     const run = () => {
       if (signal && onAbort) {
         signal.removeEventListener('abort', onAbort);
@@ -911,7 +958,6 @@ function withJobLock(fn, hooks = null) {
       }
       if (signal && signal.aborted) {
         reject(makeAbortError());
-        pump();
         return;
       }
       activeJobs++;
@@ -922,11 +968,11 @@ function withJobLock(fn, hooks = null) {
         hooks.onStart({ waitMs, activeJobs, queueLen: jobQueue.length, maxJobs: MAX_JOBS });
       }
       fn().then(
-        (v) => { activeJobs--; pump(); resolve(v); },
-        (e) => { activeJobs--; pump(); reject(e); }
+        (v) => { activeJobs--; drainJobQueue(); resolve(v); },
+        (e) => { activeJobs--; drainJobQueue(); reject(e); }
       );
     };
-    if (activeJobs < MAX_JOBS) {
+    if (activeJobs < effectiveMaxJobs()) {
       run();
     } else {
       if (signal) {
@@ -1083,6 +1129,7 @@ function buildHlsVodPlaylist(duration, segDur = HLS_SEG_DURATION) {
     `#EXT-X-TARGETDURATION:${targetDuration}`,
     '#EXT-X-MEDIA-SEQUENCE:0',
     '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-INDEPENDENT-SEGMENTS',
   ];
   for (const seg of segs) {
     lines.push(`#EXTINF:${seg.dur.toFixed(3)},`);
@@ -1094,8 +1141,11 @@ function buildHlsVodPlaylist(duration, segDur = HLS_SEG_DURATION) {
 
 function buildHlsFfmpegArgs(realPath, sessionDir, startIdx, segDur = HLS_SEG_DURATION, decoder = null) {
   const startSec = startIdx * segDur;
-  const hlsCutTime = Math.max(1, segDur - 0.5);
-  const args = ['-y', '-hide_banner', '-loglevel', 'error'];
+  const hlsCutTime = Math.max(1, +(segDur - 0.1).toFixed(2));
+  const vf = HLS_MAX_HEIGHT > 0
+    ? `scale=w='trunc((iw*min(1,${HLS_MAX_HEIGHT}/max(1,min(iw,ih)))+0.001)/2)*2':h='trunc((ih*min(1,${HLS_MAX_HEIGHT}/max(1,min(iw,ih)))+0.001)/2)*2':flags=bilinear`
+    : 'scale=trunc(iw/2)*2:trunc(ih/2)*2';
+  const args = ['-y', '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts'];
   if (startSec > 0) {
     args.push('-ss', String(startSec));
   }
@@ -1105,11 +1155,17 @@ function buildHlsFfmpegArgs(realPath, sessionDir, startIdx, segDur = HLS_SEG_DUR
   args.push(
     '-i', realPath,
     '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
-    '-c:v', 'libx264', '-preset', HLS_PRESET, '-crf', String(HLS_CRF), '-pix_fmt', 'yuv420p',
-    '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
-    '-g', '1200', '-keyint_min', '1', '-sc_threshold', '0',
+    '-c:v', 'libx264', '-preset', HLS_PRESET, '-crf', String(HLS_CRF), '-profile:v', 'main', '-pix_fmt', 'yuv420p',
+  );
+  if (HLS_MAXRATE_KBPS > 0) {
+    args.push('-maxrate', `${HLS_MAXRATE_KBPS}k`, '-bufsize', `${HLS_MAXRATE_KBPS * 2}k`);
+  }
+  args.push(
+    '-vf', vf,
+    '-g', '1200', '-keyint_min', '1', '-sc_threshold', '0', '-flags', '+cgop', '-forced-idr', '1',
     '-force_key_frames', `expr:gte(t,${segDur}+n_forced*${segDur})`,
     '-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k',
+    '-af', 'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
     '-max_muxing_queue_size', '1024',
   );
   if (startSec > 0) {
@@ -1141,11 +1197,11 @@ function hlsSessionKey(realPath, stat) {
 function runHlsGc() {
   const now = Date.now();
   for (const [key, session] of hlsSessions.entries()) {
-    const workerRunning = Boolean(session.worker && !session.worker.exited);
+    const workerRunning = Boolean(session.starting || (session.worker && !session.worker.exited));
     if (workerRunning && session.waiters.length === 0 && (now - session.lastAccessAt) >= HLS_WORKER_IDLE_MS) {
       stopHlsWorker(session, 'idle_gc');
     }
-    const activeAfter = Boolean(session.worker && !session.worker.exited);
+    const activeAfter = Boolean(session.starting || (session.worker && !session.worker.exited));
     if (!activeAfter && session.waiters.length === 0 && (now - session.lastAccessAt) >= HLS_TTL_MS) {
       hlsSessions.delete(key);
       fsp.rm(session.dir, { recursive: true, force: true }).catch(() => {});
@@ -1175,6 +1231,8 @@ function getOrCreateHlsSession(realPath, stat) {
       lastAccessAt: Date.now(),
       lastRequestedIdx: 0,
       worker: null,
+      starting: null,
+      resumingAhead: false,
       workerSeq: 0,
       waiters: [],
     };
@@ -1211,6 +1269,7 @@ function rejectHlsWaiters(session, err) {
 
 function stopHlsWorker(session, reason, rejectWaitersErr = null) {
   session.workerSeq++;
+  session.starting = null;
   const worker = session.worker;
   if (worker && !worker.exited) {
     worker.killedByUs = true;
@@ -1235,6 +1294,7 @@ function stopHlsWorker(session, reason, rejectWaitersErr = null) {
   if (rejectWaitersErr) {
     rejectHlsWaiters(session, rejectWaitersErr);
   }
+  drainJobQueue();
 }
 
 function evictLruHlsWorkerIfNeeded(excludeSession) {
@@ -1242,7 +1302,7 @@ function evictLruHlsWorkerIfNeeded(excludeSession) {
     let activeCount = 0;
     let oldest = null;
     for (const s of hlsSessions.values()) {
-      if (s.worker && !s.worker.exited) {
+      if (s.starting || (s.worker && !s.worker.exited)) {
         activeCount++;
         if (s !== excludeSession && (!oldest || s.lastAccessAt < oldest.lastAccessAt)) {
           oldest = s;
@@ -1263,119 +1323,183 @@ async function cleanStaleTmpFiles(dir) {
   }
 }
 
-async function startHlsWorker(session, startIdx, allowHw = true) {
+function startHlsWorker(session, startIdx, allowHw = true) {
   const seq = ++session.workerSeq;
-  evictLruHlsWorkerIfNeeded(session);
-  await fsp.mkdir(session.dir, { recursive: true });
-  await cleanStaleTmpFiles(session.dir);
-  const v4l2 = allowHw ? await getV4l2Available() : false;
-  if (seq !== session.workerSeq) return;
-  const decoder = allowHw ? pickDecoder(session.codec, v4l2) : null;
-  const args = buildHlsFfmpegArgs(session.realPath, session.dir, startIdx, HLS_SEG_DURATION, decoder);
-  const proc = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-  const worker = {
-    proc,
-    startIdx,
-    nextCheckIdx: startIdx,
-    highestProducedIdx: startIdx - 1,
-    decoder,
-    exited: false,
-    exitCode: null,
-    killedByUs: false,
-    stderrTail: '',
-    pollTimer: null,
-    killTimer: null,
-  };
-  session.worker = worker;
-  logInfo(`hls worker_start key=${session.key} start_idx=${startIdx} start_sec=${startIdx * HLS_SEG_DURATION} dec=${decoder || 'sw'} path=${safeVal(session.realPath)}`);
+  const promise = (async () => {
+    try {
+      evictLruHlsWorkerIfNeeded(session);
+      await fsp.mkdir(session.dir, { recursive: true });
+      if (seq !== session.workerSeq) return;
+      if (!session.worker || session.worker.exited) {
+        await cleanStaleTmpFiles(session.dir);
+        if (seq !== session.workerSeq) return;
+      }
+      const v4l2 = allowHw ? await getV4l2Available() : false;
+      if (seq !== session.workerSeq) return;
+      const decoder = allowHw ? pickDecoder(session.codec, v4l2) : null;
+      const args = buildHlsFfmpegArgs(session.realPath, session.dir, startIdx, HLS_SEG_DURATION, decoder);
+      const proc = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      const worker = {
+        proc,
+        startIdx,
+        nextCheckIdx: startIdx,
+        highestProducedIdx: startIdx - 1,
+        decoder,
+        exited: false,
+        exitCode: null,
+        killedByUs: false,
+        stderrTail: '',
+        pollTimer: null,
+        killTimer: null,
+      };
+      session.worker = worker;
+      logInfo(
+        `hls worker_start key=${session.key} start_idx=${startIdx} start_sec=${startIdx * HLS_SEG_DURATION} ` +
+        `dec=${decoder || 'sw'} preset=${HLS_PRESET} crf=${HLS_CRF} ` +
+        `maxrate=${HLS_MAXRATE_KBPS ? `${HLS_MAXRATE_KBPS}k` : 'off'} max_h=${HLS_MAX_HEIGHT || 'off'} ` +
+        `seg_sec=${HLS_SEG_DURATION} path=${safeVal(session.realPath)}`
+      );
 
-  if (proc.stderr) {
-    proc.stderr.on('data', (chunk) => {
-      worker.stderrTail = (worker.stderrTail + chunk.toString('utf8')).slice(-2048);
-    });
-  }
+      if (proc.stderr) {
+        proc.stderr.on('data', (chunk) => {
+          worker.stderrTail = (worker.stderrTail + chunk.toString('utf8')).slice(-2048);
+        });
+      }
 
-  let checkPromise = null;
-  const checkSegments = (force = false) => {
-    if (checkPromise) {
-      if (!force) return checkPromise;
-      return checkPromise.catch(() => {}).then(() => checkSegments(false));
-    }
-    checkPromise = (async () => {
-      try {
-        while (true) {
-          const nextFile = path.join(session.dir, hlsSegFileName(worker.nextCheckIdx));
-          const st = await fsp.stat(nextFile).catch(() => null);
-          if (!st || !st.isFile() || st.size <= 0) break;
-          worker.highestProducedIdx = worker.nextCheckIdx;
-          worker.nextCheckIdx++;
+      let checkPromise = null;
+      const checkSegments = (force = false) => {
+        if (checkPromise) {
+          if (!force) return checkPromise;
+          return checkPromise.catch(() => {}).then(() => checkSegments(false));
         }
-        const pending = session.waiters.slice();
-        for (const waiter of pending) {
-          if (waiter.settled) continue;
-          const wf = path.join(session.dir, hlsSegFileName(waiter.idx));
-          const st = await fsp.stat(wf).catch(() => null);
-          if (st && st.isFile() && st.size > 0) {
-            if (removeHlsWaiter(session, waiter)) {
-              waiter.resolve({ segPath: wf, source: 'transcoded' });
+        checkPromise = (async () => {
+          try {
+            while (true) {
+              const nextFile = path.join(session.dir, hlsSegFileName(worker.nextCheckIdx));
+              const st = await fsp.stat(nextFile).catch(() => null);
+              if (!st || !st.isFile() || st.size <= 0) break;
+              worker.highestProducedIdx = worker.nextCheckIdx;
+              worker.nextCheckIdx++;
             }
+            const pending = session.waiters.slice();
+            for (const waiter of pending) {
+              if (waiter.settled) continue;
+              const wf = path.join(session.dir, hlsSegFileName(waiter.idx));
+              const st = await fsp.stat(wf).catch(() => null);
+              if (st && st.isFile() && st.size > 0) {
+                if (removeHlsWaiter(session, waiter)) {
+                  waiter.resolve({ segPath: wf, source: 'transcoded' });
+                }
+              }
+            }
+            if (!worker.exited && session.worker === worker && session.waiters.length === 0) {
+              if (worker.highestProducedIdx >= worker.startIdx && (worker.highestProducedIdx - session.lastRequestedIdx) >= HLS_MAX_AHEAD_SEGMENTS) {
+                stopHlsWorker(session, 'lead_ahead');
+              } else if ((Date.now() - session.lastAccessAt) >= HLS_WORKER_IDLE_MS) {
+                stopHlsWorker(session, 'idle');
+              }
+            }
+            drainJobQueue();
+          } finally {
+            checkPromise = null;
           }
+        })();
+        return checkPromise;
+      };
+
+      worker.pollTimer = setInterval(() => { checkSegments().catch(() => {}); }, 50);
+      if (typeof worker.pollTimer.unref === 'function') worker.pollTimer.unref();
+
+      const onFinish = (code, spawnErr = null) => {
+        if (worker.exited) return;
+        worker.exited = true;
+        worker.exitCode = code;
+        if (worker.pollTimer) {
+          clearInterval(worker.pollTimer);
+          worker.pollTimer = null;
         }
-        if (!worker.exited && session.worker === worker && session.waiters.length === 0) {
-          if (worker.highestProducedIdx >= worker.startIdx && (worker.highestProducedIdx - session.lastRequestedIdx) >= HLS_MAX_AHEAD_SEGMENTS) {
-            stopHlsWorker(session, 'lead_ahead');
-          } else if ((Date.now() - session.lastAccessAt) >= HLS_WORKER_IDLE_MS) {
-            stopHlsWorker(session, 'idle');
+        if (worker.killTimer) {
+          clearTimeout(worker.killTimer);
+          worker.killTimer = null;
+        }
+        if (spawnErr) {
+          worker.stderrTail = (worker.stderrTail + ' ' + spawnErr.message).slice(-2048);
+        }
+        checkSegments(true).catch(() => {}).finally(() => {
+          drainJobQueue();
+          if (session.worker !== worker || worker.killedByUs) return;
+          if (code !== 0) {
+            if (worker.decoder && worker.highestProducedIdx < worker.startIdx) {
+              logWarn(`hls hw_decode_fallback key=${session.key} start_idx=${worker.startIdx} path=${safeVal(session.realPath)} err=${safeVal(worker.stderrTail.trim())}`);
+              startHlsWorker(session, worker.startIdx, false).catch((retryErr) => {
+                rejectHlsWaiters(session, retryErr);
+              });
+              return;
+            }
+            const msg = `ffmpeg hls failed: ${worker.stderrTail.trim() || `exit ${code}`}`;
+            logError(`hls worker_failed key=${session.key} code=${code} start_idx=${worker.startIdx} produced=${worker.highestProducedIdx} path=${safeVal(session.realPath)} err=${safeVal(worker.stderrTail.trim())}`);
+            rejectHlsWaiters(session, new Error(msg));
+            return;
           }
-        }
-      } finally {
-        checkPromise = null;
+          const eofErr = new Error('HLS segment not produced before EOF');
+          eofErr.code = 'HLS_EOF_NO_SEG';
+          rejectHlsWaiters(session, eofErr);
+        });
+      };
+
+      proc.on('error', (err) => onFinish(-1, err));
+      proc.on('exit', (code) => onFinish(code === null ? -1 : code));
+    } finally {
+      if (session.starting && session.starting.seq === seq) {
+        session.starting = null;
       }
-    })();
-    return checkPromise;
-  };
+      drainJobQueue();
+    }
+  })();
+  session.starting = { seq, startIdx, promise };
+  return promise;
+}
 
-  worker.pollTimer = setInterval(() => { checkSegments().catch(() => {}); }, 100);
-  if (typeof worker.pollTimer.unref === 'function') worker.pollTimer.unref();
+function prestartHlsWorker(session) {
+  if (session.starting || (session.worker && !session.worker.exited)) return;
+  const seq = session.workerSeq;
+  const seg0 = path.join(session.dir, hlsSegFileName(0));
+  fsp.stat(seg0)
+    .then((st) => Boolean(st && st.isFile() && st.size > 0), () => false)
+    .then((exists) => {
+      if (exists || seq !== session.workerSeq) return;
+      if (session.starting || (session.worker && !session.worker.exited)) return;
+      startHlsWorker(session, 0, true).catch(() => {});
+    })
+    .catch(() => {});
+}
 
-  const onFinish = (code, spawnErr = null) => {
-    if (worker.exited) return;
-    worker.exited = true;
-    worker.exitCode = code;
-    if (worker.pollTimer) {
-      clearInterval(worker.pollTimer);
-      worker.pollTimer = null;
-    }
-    if (worker.killTimer) {
-      clearTimeout(worker.killTimer);
-      worker.killTimer = null;
-    }
-    if (spawnErr) {
-      worker.stderrTail = (worker.stderrTail + ' ' + spawnErr.message).slice(-2048);
-    }
-    checkSegments(true).catch(() => {}).finally(() => {
-      if (session.worker !== worker || worker.killedByUs) return;
-      if (code !== 0) {
-        if (worker.decoder && worker.highestProducedIdx < worker.startIdx) {
-          logWarn(`hls hw_decode_fallback key=${session.key} start_idx=${worker.startIdx} path=${safeVal(session.realPath)} err=${safeVal(worker.stderrTail.trim())}`);
-          startHlsWorker(session, worker.startIdx, false).catch((retryErr) => {
-            rejectHlsWaiters(session, retryErr);
-          });
-          return;
+function maybeResumeHlsAhead(session, fromIdx) {
+  if (session.resumingAhead || session.starting || (session.worker && !session.worker.exited)) return;
+  const seq = session.workerSeq;
+  const limit = session.totalSegments !== null
+    ? Math.min(session.totalSegments - 1, fromIdx + HLS_RESUME_AHEAD)
+    : fromIdx + HLS_RESUME_AHEAD;
+  if (fromIdx + 1 > limit) return;
+  session.resumingAhead = true;
+  (async () => {
+    try {
+      for (let k = fromIdx + 1; k <= limit; k++) {
+        if (seq !== session.workerSeq || session.starting || (session.worker && !session.worker.exited)) return;
+        const st = await fsp.stat(path.join(session.dir, hlsSegFileName(k))).catch(() => null);
+        if (!st || !st.isFile() || st.size <= 0) {
+          if (seq === session.workerSeq && !session.starting && (!session.worker || session.worker.exited)) {
+            await startHlsWorker(session, k, true);
+          }
+          break;
         }
-        const msg = `ffmpeg hls failed: ${worker.stderrTail.trim() || `exit ${code}`}`;
-        logError(`hls worker_failed key=${session.key} code=${code} start_idx=${worker.startIdx} produced=${worker.highestProducedIdx} path=${safeVal(session.realPath)} err=${safeVal(worker.stderrTail.trim())}`);
-        rejectHlsWaiters(session, new Error(msg));
-        return;
       }
-      const eofErr = new Error('HLS segment not produced before EOF');
-      eofErr.code = 'HLS_EOF_NO_SEG';
-      rejectHlsWaiters(session, eofErr);
-    });
-  };
-
-  proc.on('error', (err) => onFinish(-1, err));
-  proc.on('exit', (code) => onFinish(code === null ? -1 : code));
+    } catch {
+      // best-effort background resume
+    } finally {
+      session.resumingAhead = false;
+    }
+  })();
 }
 
 async function ensureHlsSegment(session, idx, signal) {
@@ -1386,10 +1510,18 @@ async function ensureHlsSegment(session, idx, signal) {
 
   const cached = await fsp.stat(segPath).catch(() => null);
   if (cached && cached.isFile() && cached.size > 0) {
+    maybeResumeHlsAhead(session, idx);
     return { segPath, source: 'cache' };
   }
 
-  if (session.worker && !session.worker.exited) {
+  if (session.starting) {
+    if (idx >= session.starting.startIdx && idx <= session.starting.startIdx + HLS_SEEK_THRESHOLD) {
+      await session.starting.promise;
+    } else {
+      stopHlsWorker(session, 'seek', makeAbortError());
+      await startHlsWorker(session, idx, true);
+    }
+  } else if (session.worker && !session.worker.exited) {
     const leadBase = Math.max(session.worker.startIdx, session.worker.highestProducedIdx);
     if (idx < session.worker.startIdx || idx > leadBase + HLS_SEEK_THRESHOLD) {
       stopHlsWorker(session, 'seek', makeAbortError());
@@ -1400,9 +1532,17 @@ async function ensureHlsSegment(session, idx, signal) {
   }
 
   if (signal && signal.aborted) throw makeAbortError();
-  const recheck = await fsp.stat(segPath).catch(() => null);
+  let recheck = await fsp.stat(segPath).catch(() => null);
   if (recheck && recheck.isFile() && recheck.size > 0) {
     return { segPath, source: 'transcoded' };
+  }
+  if (!session.starting && (!session.worker || session.worker.exited)) {
+    await startHlsWorker(session, idx, true);
+    if (signal && signal.aborted) throw makeAbortError();
+    recheck = await fsp.stat(segPath).catch(() => null);
+    if (recheck && recheck.isFile() && recheck.size > 0) {
+      return { segPath, source: 'transcoded' };
+    }
   }
 
   return new Promise((resolve, reject) => {
@@ -1435,7 +1575,9 @@ async function ensureHlsSegment(session, idx, signal) {
 
 async function waitForFallbackEventPlaylist(session, signal) {
   if (signal && signal.aborted) throw makeAbortError();
-  if (!session.worker || session.worker.exited) {
+  if (session.starting) {
+    await session.starting.promise;
+  } else if (!session.worker || session.worker.exited) {
     await startHlsWorker(session, 0, true);
   }
   const m3u8Path = path.join(session.dir, 'worker_0.m3u8');
@@ -1446,7 +1588,7 @@ async function waitForFallbackEventPlaylist(session, signal) {
     if (content && content.includes('.ts')) {
       return content;
     }
-    if (!session.worker || session.worker.exited) {
+    if (!session.starting && (!session.worker || session.worker.exited)) {
       if (content && content.includes('.ts')) return content;
       const tail = session.worker ? session.worker.stderrTail.trim() : '';
       throw new Error(`ffmpeg hls failed: ${tail || 'no playlist generated'}`);
@@ -1651,6 +1793,7 @@ async function handle(req, res) {
         session.duration = info.duration;
         session.totalSegments = segs.length;
         session.lastAccessAt = Date.now();
+        prestartHlsWorker(session);
         logInfo(`hls playlist key=${session.key} dur=${info.duration.toFixed(2)}s segs=${segs.length} path=${safeVal(hReal)}`);
         return send(res, 200, playlist, {
           'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
@@ -1730,10 +1873,13 @@ async function handle(req, res) {
     }
     const segMs = Date.now() - startMs;
     const segKb = Math.round(segStat.size / 1024);
+    const ahead = (session.worker && !session.worker.exited)
+      ? Math.max(0, session.worker.highestProducedIdx - idx)
+      : '-';
     if (segResult.source === 'cache') {
-      logDebug(`hls segment src=cache key=${session.key} idx=${idx} ms=${segMs} kb=${segKb} path=${safeVal(sReal)}`);
+      logDebug(`hls segment src=cache key=${session.key} idx=${idx} ms=${segMs} kb=${segKb} ahead=${ahead} path=${safeVal(sReal)}`);
     } else {
-      logInfo(`hls segment src=transcoded key=${session.key} idx=${idx} ms=${segMs} kb=${segKb} path=${safeVal(sReal)}`);
+      logInfo(`hls segment src=transcoded key=${session.key} idx=${idx} ms=${segMs} kb=${segKb} ahead=${ahead} path=${safeVal(sReal)}`);
     }
     res.writeHead(200, {
       'Content-Type': 'video/mp2t',
@@ -2043,7 +2189,8 @@ module.exports = {
   makeImageThumb, makeVideoThumb, makeVideoPreview, makeVideoSlideshow, makeVideoMix,
   buildAnimatedWebP, stripWebpContainer, parseWebpDimsSync, getWebpDims,
   extractVideoFrame, extractVideoPreviewFrames, extractVideoFramesParallel,
-  computeHlsSegments, buildHlsVodPlaylist, buildHlsFfmpegArgs, hlsSegFileName, stopAllHlsSessions, HLS_SEG_DURATION,
+  computeHlsSegments, buildHlsVodPlaylist, buildHlsFfmpegArgs, hlsSegFileName, stopAllHlsSessions,
+  HLS_SEG_DURATION, HLS_PRESET, HLS_CRF, HLS_MAX_HEIGHT, HLS_MAXRATE_KBPS,
   mapConcurrent, runSingleFlight, withJobLock, withStillLock, withImageLock,
   parseLogLevel, setLogLevel, getLogLevel, getStatsSnapshot, resetStats, formatStatsLine,
   setRoots, ROOTS, CACHE_DIR, TOKEN, PORT, CPUS, MAX_JOBS, MAX_STILL_JOBS, MAX_IMG_JOBS, WEBP_EFFORT,
